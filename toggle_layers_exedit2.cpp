@@ -452,8 +452,18 @@ namespace {
 		inputs[1].mi.dwFlags = up_flag;
 		inputs[1].mi.mouseData = data;
 
-		// 再送したイベントは、フックを素通しさせる (カーソルは動いていないので座標指定は不要)
-		g_replay_remaining = static_cast<int>(SendInput(2, inputs, sizeof(INPUT)));
+		// SendInput が発生させるイベントがフックに届く前に、再送分を登録しておく。
+		// SendInput の戻り値を受け取ってから登録すると、フックが先に呼ばれた場合に
+		// 再送イベントを通常入力として再処理してしまう。
+		g_replay_remaining = 2;
+		const UINT sent = SendInput(2, inputs, sizeof(INPUT));
+
+		// 送信に失敗・部分成功した場合、まだフックを通過していない分だけ残す。
+		// SendInput 中にフックが呼ばれた場合も考慮し、既に消費した数を差し引く。
+		if (sent < 2) {
+			const int consumed = 2 - g_replay_remaining;
+			g_replay_remaining = (std::max)(0, static_cast<int>(sent) - consumed);
+		}
 	}
 
 	// 本体の HWND、または分離されたレイヤー編集ウィンドウかを判定する
@@ -501,6 +511,21 @@ namespace {
 		}
 
 		return false;
+	}
+
+	// 現在の GUI スレッドがメニュー操作中かを診断する。ここでは挙動を変更しない。
+	DWORD GetCurrentMenuModeFlags() {
+		GUITHREADINFO info{};
+		info.cbSize = sizeof(info);
+		if (!GetGUIThreadInfo(0, &info)) {
+			return 0xFFFFFFFF; // 取得失敗
+		}
+		return info.flags;
+	}
+
+	bool IsMenuModeFlags(DWORD flags) {
+		if (flags == 0xFFFFFFFF) return false;
+		return (flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)) != 0;
 	}
 
 	// 押下位置がレイヤーヘッダーで、割り当てがあれば、押下を奪って追跡を始める
@@ -635,6 +660,14 @@ namespace {
 		// 移動は奪わない (奪うとカーソル位置の更新が止まる)
 		if (message == WM_MOUSEMOVE) {
 			if (g_gesture.active) {
+				const DWORD flags = GetCurrentMenuModeFlags();
+				if (IsMenuModeFlags(flags)) {
+					// メニュー操作中はジェスチャー状態を破棄
+					ResetGesture();
+					return CallNextHookEx(g_mouse_hook, code, wparam, lparam);
+				}
+			}
+			if (g_gesture.active) {
 				if (IsButtonDown(g_gesture.button)) {
 					StepGesture(mh.pt);
 				}
@@ -651,9 +684,22 @@ namespace {
 			return CallNextHookEx(g_mouse_hook, code, wparam, lparam);
 		}
 
-		// 自分で再送したクリックは処理しない
+		GUITHREADINFO gui_info{};
+		gui_info.cbSize = sizeof(gui_info);
+		const DWORD menu_flags = GetGUIThreadInfo(0, &gui_info) ? gui_info.flags : 0xFFFFFFFF;
+
+		// 自分で再送したクリックは処理しない。再送イベントは押下・離上の順とは限らないため、
+		// ボタン種別ではなく、再送したボタンイベント数で追跡する。
 		if (g_replay_remaining > 0) {
 			--g_replay_remaining;
+			return CallNextHookEx(g_mouse_hook, code, wparam, lparam);
+		}
+
+		// メニュー項目のクリックをレイヤーヘッダー操作として誤認しない
+		if (IsMenuModeFlags(menu_flags)) {
+			if (g_gesture.active) {
+				ResetGesture();
+			}
 			return CallNextHookEx(g_mouse_hook, code, wparam, lparam);
 		}
 
