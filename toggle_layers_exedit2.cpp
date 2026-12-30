@@ -15,7 +15,8 @@
 
 namespace {
 
-	constexpr DWORD kRequiredVersion = 2004500; // 必須バージョン: beta45
+	// 必須バージョン: v2.1.14 (シーン名ボタンやタイムゲージ上で切替操作が行われないように修正)
+	constexpr DWORD kRequiredVersion = 2011400;
 	constexpr wchar_t kIniFileName[] = L"toggle_layers.ini";
 	constexpr wchar_t kIniSection[] = L"mouse_override.layer.drag";
 
@@ -25,13 +26,13 @@ namespace {
 	EDIT_HANDLE* g_edit_handle = nullptr;
 	HWND g_host_window = nullptr;
 	HHOOK g_mouse_hook = nullptr;
-	int g_replay_remaining = 0;               // SendInput で再送した、まだ届いていないボタンイベントの数
+	UINT_PTR g_click_timer = 0;              // クリックを渡すのを待っているタイマー (0 なら待ちなし)
 	int g_hook_depth = 0;                     // フックプロシージャの入れ子の深さ (再入ガード用)
 	std::atomic<bool> g_host_ready{ false };  // ホストが API を受け付けられる状態になったか (プロジェクトのロード後)
 
 	COMMON_PLUGIN_TABLE g_plugin_table = {
 		L"レイヤー一括切り替え",
-		L"レイヤー一括切り替え v2.3 ported by Garech"
+		L"レイヤー一括切り替え v2.4 ported by Garech"
 	};
 
 	// ------------------------------------------------------------------
@@ -80,7 +81,6 @@ namespace {
 
 	// [ボタン][修飾キーのビット] -> 動作。未指定は None (0) になる
 	std::array<std::array<Action, kModCombos>, kButtonCount> g_actions{};
-	size_t g_action_count = 0;
 
 	unsigned CurrentModifiers() {
 		unsigned mods = 0;
@@ -111,7 +111,6 @@ namespace {
 			if (pos == std::wstring::npos) pos = inner.size();
 			std::wstring token = inner.substr(start, pos - start);
 			Trim(token);
-			ToLower(token);
 			if (token == L"ctrl") mods |= kModCtrl;
 			else if (token == L"shift") mods |= kModShift;
 			else if (token == L"alt") mods |= kModAlt;
@@ -138,16 +137,16 @@ namespace {
 		return Action::None;
 	}
 
-	// ini ファイルから設定をロードする
-	void LoadConfig() {
+	// ini ファイルから設定をロードし、有効な割り当ての件数を返す
+	size_t LoadConfig() {
 		g_actions = {};
-		g_action_count = 0;
+		size_t action_count = 0;
 
 		wchar_t module_path[MAX_PATH]{};
 		const DWORD len = GetModuleFileNameW(g_instance, module_path, ARRAYSIZE(module_path));
 		if (len == 0 || len >= ARRAYSIZE(module_path)) {
 			Log(LogLevel::Error, L"DLL のパスを取得できませんでした。");
-			return;
+			return 0;
 		}
 		const std::wstring path(module_path, len);
 		const size_t slash = path.find_last_of(L"\\/");
@@ -187,7 +186,7 @@ namespace {
 		std::vector<wchar_t> buf(kBufSize);
 		if (GetPrivateProfileSectionW(kIniSection, buf.data(), kBufSize, ini_path.c_str()) == 0) {
 			Log(LogLevel::Warn, L"ini: セクション [%ls] がないか空です。", kIniSection);
-			return;
+			return 0;
 		}
 
 		// バッファは複数のヌル終端文字列が連続しており、末尾は二重ヌルで終わる
@@ -198,9 +197,7 @@ namespace {
 				continue;
 			}
 			std::wstring key = line.substr(0, eq);
-			std::wstring val = line.substr(eq + 1);
 			Trim(key);
-			Trim(val);
 			ToLower(key);
 
 			// "l<ctrl+shift>" 形式: ベース文字列 + 修飾キー
@@ -219,15 +216,16 @@ namespace {
 				continue;
 			}
 
-			const int value = _wtoi(val.c_str());
+			const int value = _wtoi(line.c_str() + eq + 1);
 			const Action action = ParseAction(value);
 			g_actions[static_cast<size_t>(button)][mods] = action;
 			if (action != Action::None) {
-				++g_action_count;
+				++action_count;
 			}
 		}
 
-		Log(LogLevel::Verbose, L"設定を読み込みました (割り当て %zu 件): %ls", g_action_count, ini_path.c_str());
+		Log(LogLevel::Verbose, L"設定を読み込みました (割り当て %zu 件): %ls", action_count, ini_path.c_str());
+		return action_count;
 	}
 
 
@@ -247,22 +245,16 @@ namespace {
 		}
 	}
 
-	// 画面X座標 x のフレーム番号 (レイヤー編集上でなければ false)
-	bool FrameAtX(EDIT_SECTION* edit, int x, int y, int* frame) {
-		int layer = 0;
-		if (!edit->pos_to_layer_frame(x, y, &layer, frame)) {
-			return false;
-		}
-		if (layer < 0 || (frame != nullptr && *frame < 0)) {
-			return false;
-		}
-		return true;
+	// 画面座標をレイヤー番号とフレーム番号に変換する (レイヤー編集上でなければ false)
+	bool CellAt(EDIT_SECTION* edit, int x, int y, int* layer, int* frame) {
+		return edit->pos_to_layer_frame(x, y, layer, frame) && *layer >= 0 && *frame >= 0;
 	}
 
 	// x 以降で、フレーム番号が target 以上になる最小のX座標を探す (右へ向かって単調増加と仮定)
 	bool FindFrameStartX(EDIT_SECTION* edit, int x, int y, int limit, int target, int* found) {
+		int layer = 0;
 		int frame = 0;
-		if (!FrameAtX(edit, x, y, &frame)) {
+		if (!CellAt(edit, x, y, &layer, &frame)) {
 			return false;
 		}
 		if (frame >= target) {
@@ -275,7 +267,7 @@ namespace {
 		int hi = x;
 		for (int step = 1;; step *= 2) {
 			hi = (std::min)(x + step, limit);
-			if (hi <= lo || !FrameAtX(edit, hi, y, &frame)) {
+			if (hi <= lo || !CellAt(edit, hi, y, &layer, &frame)) {
 				return false;
 			}
 			if (frame >= target) {
@@ -285,7 +277,7 @@ namespace {
 		}
 		while (hi - lo > 1) {
 			const int mid = lo + (hi - lo) / 2;
-			if (!FrameAtX(edit, mid, y, &frame)) {
+			if (!CellAt(edit, mid, y, &layer, &frame)) {
 				return false;
 			}
 			if (frame >= target) {
@@ -334,23 +326,21 @@ namespace {
 		}
 		int layer = 0;
 		int frame = 0;
-		if (!edit->pos_to_layer_frame(q.point.x, q.point.y, &layer, &frame)) {
+		if (!CellAt(edit, q.point.x, q.point.y, &layer, &frame) ||
+			!IsLayerHeader(edit, q.point.x, q.point.y, frame)) {
 			return;
 		}
-		if (layer < 0 || frame < 0) {
-			return;
-		}
+		q.hit = true;
 		q.layer = layer;
 		q.enable = edit->get_layer_enable(layer);
 		q.locked = edit->get_layer_lock(layer);
-		q.hit = IsLayerHeader(edit, q.point.x, q.point.y, frame);
 	}
 
 	struct TrackRequest {
 		int x = 0;           // 判定に使うスクリーン座標 (X は押下位置で固定)
 		int y = 0;
 		int last_layer = 0;  // 入出力: 最後に反映したレイヤー
-		bool first = true;   // 最初の1回は、同じレイヤーでも反映する
+		bool first = true;   // まだ一度も反映していないか (最初の1回は、同じレイヤーでも反映する)
 		bool enable = true;
 		bool lock_mode = false;
 	};
@@ -366,7 +356,7 @@ namespace {
 		int layer = r.last_layer;
 		int hit = 0;
 		int frame = 0;
-		if (edit->pos_to_layer_frame(r.x, r.y, &hit, &frame) && hit >= 0 && frame >= 0) {
+		if (CellAt(edit, r.x, r.y, &hit, &frame)) {
 			layer = hit;
 		}
 		if (!r.first && layer == r.last_layer) {
@@ -394,11 +384,10 @@ namespace {
 
 	// 押下を奪ってから離すまでの状態。
 	// 押下時にすべて決め、最初にマウスが動いた時点で切り替えを始める。
-	// 動かずに離された場合は、押下を通常のクリックとして再送する。
+	// 動かずに離された場合は、押下を通常のクリックとして渡す。
 	struct Gesture {
 		bool active = false;
 		bool armed = false;    // ドラッグと見なせる距離まで動いたか (false のままなら単なるクリック)
-		bool started = false;  // 切り替えを開始したか
 		Button button = Button::L;
 		POINT down{};
 		int last_y = 0;
@@ -431,39 +420,55 @@ namespace {
 		g_gesture = {};
 	}
 
-	// ボタンの押下と離上を、元の位置のまま再送して通常のクリックにする
-	void ReplayClick(Button button) {
-		DWORD down_flag = 0;
-		DWORD up_flag = 0;
-		DWORD data = 0;
-		switch (VirtualKeyOf(button)) {
-		case VK_LBUTTON: down_flag = MOUSEEVENTF_LEFTDOWN; up_flag = MOUSEEVENTF_LEFTUP; break;
-		case VK_RBUTTON: down_flag = MOUSEEVENTF_RIGHTDOWN; up_flag = MOUSEEVENTF_RIGHTUP; break;
-		case VK_MBUTTON: down_flag = MOUSEEVENTF_MIDDLEDOWN; up_flag = MOUSEEVENTF_MIDDLEUP; break;
-		case VK_XBUTTON1: down_flag = MOUSEEVENTF_XDOWN; up_flag = MOUSEEVENTF_XUP; data = XBUTTON1; break;
-		default: down_flag = MOUSEEVENTF_XDOWN; up_flag = MOUSEEVENTF_XUP; data = XBUTTON2; break;
+	// 横取りしたクリックを、後で渡すための控え
+	struct PendingClick {
+		Button button = Button::L;
+		HWND hwnd = nullptr;
+		POINT point{};      // 押下位置 (スクリーン座標)
+		unsigned mods = 0;
+	};
+
+	PendingClick g_pending_click;
+
+	// 押下と離上を、対象のウィンドウに直接渡す。
+	void SendClick(const PendingClick& click) {
+		UINT down = WM_XBUTTONDOWN;
+		WORD key = 0;
+		WORD xbutton = 0;
+		switch (click.button) {
+		case Button::L: down = WM_LBUTTONDOWN; key = MK_LBUTTON; break;
+		case Button::R: down = WM_RBUTTONDOWN; key = MK_RBUTTON; break;
+		case Button::M: down = WM_MBUTTONDOWN; key = MK_MBUTTON; break;
+		case Button::X1: key = MK_XBUTTON1; xbutton = XBUTTON1; break;
+		default: key = MK_XBUTTON2; xbutton = XBUTTON2; break;
 		}
+		const UINT up = down + 1; // どのボタンも、離上は押下の次の値
 
-		INPUT inputs[2]{};
-		inputs[0].type = INPUT_MOUSE;
-		inputs[0].mi.dwFlags = down_flag;
-		inputs[0].mi.mouseData = data;
-		inputs[1].type = INPUT_MOUSE;
-		inputs[1].mi.dwFlags = up_flag;
-		inputs[1].mi.mouseData = data;
+		WORD mod_keys = 0;
+		if (click.mods & kModCtrl) mod_keys |= MK_CONTROL;
+		if (click.mods & kModShift) mod_keys |= MK_SHIFT;
 
-		// SendInput が発生させるイベントがフックに届く前に、再送分を登録しておく。
-		// SendInput の戻り値を受け取ってから登録すると、フックが先に呼ばれた場合に
-		// 再送イベントを通常入力として再処理してしまう。
-		g_replay_remaining = 2;
-		const UINT sent = SendInput(2, inputs, sizeof(INPUT));
+		POINT pt = click.point;
+		ScreenToClient(click.hwnd, &pt);
+		const LPARAM position = MAKELPARAM(pt.x, pt.y);
 
-		// 送信に失敗・部分成功した場合、まだフックを通過していない分だけ残す。
-		// SendInput 中にフックが呼ばれた場合も考慮し、既に消費した数を差し引く。
-		if (sent < 2) {
-			const int consumed = 2 - g_replay_remaining;
-			g_replay_remaining = (std::max)(0, static_cast<int>(sent) - consumed);
+		SendMessageW(click.hwnd, down, MAKEWPARAM(mod_keys | key, xbutton), position);
+		SendMessageW(click.hwnd, up, MAKEWPARAM(mod_keys, xbutton), position);
+	}
+
+	void CALLBACK ClickTimerProc(HWND, UINT, UINT_PTR id, DWORD) {
+		KillTimer(nullptr, id);
+		g_click_timer = 0;
+		SendClick(g_pending_click);
+	}
+
+	// フックの処理を抜けてから渡す (右クリックメニューなどが、フックの中で開かないようにする)
+	void ScheduleClick(const PendingClick& click) {
+		if (g_click_timer != 0) {
+			KillTimer(nullptr, g_click_timer);
 		}
+		g_pending_click = click;
+		g_click_timer = SetTimer(nullptr, 0, USER_TIMER_MINIMUM, ClickTimerProc);
 	}
 
 	// 本体の HWND、または分離されたレイヤー編集ウィンドウかを判定する
@@ -477,17 +482,9 @@ namespace {
 			return true;
 		}
 
-		// 同じプロセス内のウィンドウで、キャプションが「レイヤー編集」なら対象とする
+		// それ以外は、キャプションが「レイヤー編集」なら対象とする
 		const HWND root = GetAncestor(hwnd, GA_ROOT);
 		if (root == nullptr || root == g_host_window) {
-			return false;
-		}
-
-		DWORD root_pid = 0;
-		DWORD host_pid = 0;
-		GetWindowThreadProcessId(root, &root_pid);
-		if (g_host_window == nullptr ||
-			GetWindowThreadProcessId(g_host_window, &host_pid) == 0 || root_pid != host_pid) {
 			return false;
 		}
 
@@ -513,19 +510,12 @@ namespace {
 		return false;
 	}
 
-	// 現在の GUI スレッドがメニュー操作中かを診断する。ここでは挙動を変更しない。
-	DWORD GetCurrentMenuModeFlags() {
+	// 現在の GUI スレッドがメニュー操作中か (取得に失敗した場合は false)
+	bool IsInMenuMode() {
 		GUITHREADINFO info{};
 		info.cbSize = sizeof(info);
-		if (!GetGUIThreadInfo(0, &info)) {
-			return 0xFFFFFFFF; // 取得失敗
-		}
-		return info.flags;
-	}
-
-	bool IsMenuModeFlags(DWORD flags) {
-		if (flags == 0xFFFFFFFF) return false;
-		return (flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)) != 0;
+		return GetGUIThreadInfo(0, &info) &&
+			(info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)) != 0;
 	}
 
 	// 押下位置がレイヤーヘッダーで、割り当てがあれば、押下を奪って追跡を始める
@@ -560,7 +550,7 @@ namespace {
 		g.active = true;
 		g.button = button;
 		g.down = mh.pt;
-		g.last_y = mh.pt.y;
+		g.track.x = mh.pt.x;
 		g.track.last_layer = q.layer;
 		g.track.lock_mode = (action == Action::ToggleLock);
 		g.track.enable = g.track.lock_mode ? !q.locked : !q.enable;
@@ -586,7 +576,7 @@ namespace {
 				SetCapture(g.capture);
 			}
 		}
-		if (g.started && pt.y == g.last_y) {
+		if (!g.track.first && pt.y == g.last_y) {
 			return;
 		}
 
@@ -595,12 +585,10 @@ namespace {
 			return;
 		}
 
-		g.track.x = g.down.x;
 		g.track.y = pt.y;
-		g.track.first = !g.started;
 		// 失敗した場合は状態を進めず、次の移動で再試行する
 		if (g_edit_handle->call_edit_section_param(&g.track, SafeEdit<TrackImpl>)) {
-			g.started = true;
+			g.track.first = false;
 			g.last_y = pt.y;
 		}
 	}
@@ -610,12 +598,12 @@ namespace {
 		const Gesture g = g_gesture;
 		ResetGesture();
 
-		// ドラッグにならなかった場合は、何も切り替えず、押下位置での通常のクリックとして再送する
+		// ドラッグにならなかった場合は、何も切り替えず、押下位置での通常のクリックとして渡す
 		if (!g.armed) {
 			if (pt.x != g.down.x || pt.y != g.down.y) {
 				SetCursorPos(g.down.x, g.down.y);
 			}
-			ReplayClick(g.button);
+			ScheduleClick({ g.button, g.capture, g.down, CurrentModifiers() });
 		}
 	}
 
@@ -645,6 +633,9 @@ namespace {
 			return CallNextHookEx(g_mouse_hook, code, wparam, lparam);
 		}
 
+		const auto& mh = *reinterpret_cast<const MOUSEHOOKSTRUCTEX*>(lparam);
+		const UINT message = static_cast<UINT>(wparam);
+
 		// 再入ガード: 編集セクション内などでメッセージが処理され、フックが入れ子で呼ばれた場合は、何もせず通す
 		if (g_hook_depth > 0) {
 			return CallNextHookEx(g_mouse_hook, code, wparam, lparam);
@@ -654,21 +645,13 @@ namespace {
 			~DepthGuard() { --g_hook_depth; }
 		} depth_guard;
 
-		const auto& mh = *reinterpret_cast<const MOUSEHOOKSTRUCTEX*>(lparam);
-		const UINT message = static_cast<UINT>(wparam);
-
 		// 移動は奪わない (奪うとカーソル位置の更新が止まる)
 		if (message == WM_MOUSEMOVE) {
 			if (g_gesture.active) {
-				const DWORD flags = GetCurrentMenuModeFlags();
-				if (IsMenuModeFlags(flags)) {
-					// メニュー操作中はジェスチャー状態を破棄
-					ResetGesture();
-					return CallNextHookEx(g_mouse_hook, code, wparam, lparam);
+				if (IsInMenuMode()) {
+					ResetGesture(); // メニュー操作中はジェスチャー状態を破棄
 				}
-			}
-			if (g_gesture.active) {
-				if (IsButtonDown(g_gesture.button)) {
+				else if (IsButtonDown(g_gesture.button)) {
 					StepGesture(mh.pt);
 				}
 				else {
@@ -684,19 +667,8 @@ namespace {
 			return CallNextHookEx(g_mouse_hook, code, wparam, lparam);
 		}
 
-		GUITHREADINFO gui_info{};
-		gui_info.cbSize = sizeof(gui_info);
-		const DWORD menu_flags = GetGUIThreadInfo(0, &gui_info) ? gui_info.flags : 0xFFFFFFFF;
-
-		// 自分で再送したクリックは処理しない。再送イベントは押下・離上の順とは限らないため、
-		// ボタン種別ではなく、再送したボタンイベント数で追跡する。
-		if (g_replay_remaining > 0) {
-			--g_replay_remaining;
-			return CallNextHookEx(g_mouse_hook, code, wparam, lparam);
-		}
-
 		// メニュー項目のクリックをレイヤーヘッダー操作として誤認しない
-		if (IsMenuModeFlags(menu_flags)) {
+		if (IsInMenuMode()) {
 			if (g_gesture.active) {
 				ResetGesture();
 			}
@@ -759,6 +731,10 @@ EXTERN_C __declspec(dllexport) void UninitializePlugin() {
 		g_mouse_hook = nullptr;
 	}
 	ResetGesture();
+	if (g_click_timer != 0) {
+		KillTimer(nullptr, g_click_timer);
+		g_click_timer = 0;
+	}
 	g_host_ready = false;
 	g_edit_handle = nullptr;
 	g_host_window = nullptr;
@@ -773,23 +749,20 @@ EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable() {
 // 登録処理　設定を読み込み、割り当てがあればマウスフックを設置する
 EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host) {
 	g_edit_handle = host->create_edit_handle();
-	if (g_edit_handle == nullptr) {
-		Log(LogLevel::Error, L"create_edit_handle に失敗しました。");
+
+	if (LoadConfig() == 0) {
 		return;
 	}
-
-	LoadConfig();
 
 	// ホストの初期化が終わるまで、フックはホストの API を呼ばない (OnProjectLoad が合図)
 	g_host_ready = false;
 	host->register_project_load_handler(OnProjectLoad);
 
 	// ホストの UI スレッドにだけフックを掛ける (システム全体の入力には影響しない)
-	const HWND host_window = g_edit_handle->get_host_app_window();
-	g_host_window = host_window;
-	DWORD thread_id = (host_window != nullptr) ? GetWindowThreadProcessId(host_window, nullptr) : 0;
+	g_host_window = g_edit_handle->get_host_app_window();
+	const DWORD thread_id = GetWindowThreadProcessId(g_host_window, nullptr);
 	if (thread_id == 0) {
-		thread_id = GetCurrentThreadId();
+		return;
 	}
 
 	g_mouse_hook = SetWindowsHookExW(WH_MOUSE, MouseHookProc, g_instance, thread_id);
